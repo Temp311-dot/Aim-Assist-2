@@ -6,13 +6,16 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
       - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Instalar Ninja
+        run: choco install ninja -y
 
       - name: Configure vcpkg
         shell: pwsh
@@ -21,15 +24,20 @@ jobs:
           C:\vcpkg\bootstrap-vcpkg.bat
           "VCPKG_ROOT=C:\vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Configure
+        run: cmake --preset release
+
       - name: Build
+        run: cmake --build build/release
+
+      - name: Mostrar logs do vcpkg se falhar
+        if: failure()
+        shell: pwsh
         run: |
-          cmake --preset release
-          cmake --build --preset release
+          Get-ChildItem -Recurse C:\vcpkg\buildtrees -Filter "*.log" -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*out.log" -or $_.Name -like "*err.log" } | ForEach-Object { Write-Host "=== $($_.FullName) ==="; Get-Content $_.FullName -Tail 40 }
 
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-dll
           path: |
-            **/*.dll
-            !**/vcpkg/**
-            !**/vcpkg_installed/**
+            build/release/*.dll
