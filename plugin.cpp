@@ -1,6 +1,7 @@
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
 #include <cmath>
+#include <algorithm>
 
 namespace AimAssist {
     // Configurações do Aim Assist
