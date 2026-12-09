@@ -21,15 +21,12 @@ jobs:
           C:\vcpkg\bootstrap-vcpkg.bat
           "VCPKG_ROOT=C:\vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Listar presets
-        run: cmake --list-presets
-
-     - name: Build
+      - name: Build
         run: |
           cmake --preset release
           cmake --build --preset release
 
-  - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: plugin-dll
           path: |
