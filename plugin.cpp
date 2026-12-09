@@ -94,10 +94,10 @@ namespace AimAssist {
             return true;
         }
 
-        // 2. Checa se está carregando uma magia em qualquer mão
+        // 2. Checa se está carregando/preparando uma magia em qualquer mão
         for (int i = 0; i < 2; ++i) {
             auto caster = player->GetMagicCaster(static_cast<RE::MagicSystem::CastingSource>(i));
-            if (caster && caster->state == RE::MagicCaster::State::kCharging) {
+            if (caster && static_cast<std::uint32_t>(caster->state) != 0) {
                 return true;
             }
         }
