@@ -1,0 +1,35 @@
+name: Build DLL
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure vcpkg
+        shell: pwsh
+        run: |
+          git clone https://github.com/microsoft/vcpkg C:\vcpkg
+          C:\vcpkg\bootstrap-vcpkg.bat
+          "VCPKG_ROOT=C:\vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Listar presets
+        run: cmake --list-presets
+
+      - name: Build
+        run: |
+          cmake --preset NOME_DO_PRESET
+          cmake --build build --config Release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-dll
+          path: build/**/*.dll
