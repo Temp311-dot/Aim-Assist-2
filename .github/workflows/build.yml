@@ -24,12 +24,15 @@ jobs:
       - name: Listar presets
         run: cmake --list-presets
 
-      - name: Build
+     - name: Build
         run: |
-          cmake --preset NOME_DO_PRESET
-          cmake --build build --config Release
+          cmake --preset release
+          cmake --build --preset release
 
-      - uses: actions/upload-artifact@v4
+  - uses: actions/upload-artifact@v4
         with:
           name: plugin-dll
-          path: build/**/*.dll
+          path: |
+            **/*.dll
+            !**/vcpkg/**
+            !**/vcpkg_installed/**
