@@ -1,13 +1,86 @@
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
-#include <cmath>
 #include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <string>
 
 namespace AimAssist {
-    // Configurações do Aim Assist
+    // Configurações (valores padrão, sobrescritos pelo .ini)
     constexpr float MAX_DISTANCE = 3500.0f;   // Alcance máximo (~50 metros no jogo)
-    constexpr float MAX_ANGLE_DEG = 12.0f;    // Cone de detecção ao redor da mira (graus)
-    constexpr float SMOOTH_SPEED = 8.0f;      // Velocidade do "puxão" da mira
+
+    struct Settings {
+        float maxAngleDeg = 12.0f;   // Cone de detecção ao redor da mira (graus)
+        float smoothSpeed = 8.0f;    // Velocidade do "puxão" da mira
+        float targetHeight = 0.75f;  // Altura do alvo no corpo (0.75 = peito, 0.90 = cabeça)
+    };
+    inline Settings g_settings;
+
+    // Remove espaços no começo e no fim
+    std::string Trim(const std::string& s) {
+        const char* ws = " \t\r\n";
+        auto start = s.find_first_not_of(ws);
+        if (start == std::string::npos) return "";
+        auto end = s.find_last_not_of(ws);
+        return s.substr(start, end - start + 1);
+    }
+
+    // Converte texto em float (aceita "12.0", "12.0f", "12,0")
+    bool ParseFloat(std::string text, float& out) {
+        text = Trim(text);
+        if (!text.empty() && (text.back() == 'f' || text.back() == 'F')) text.pop_back();
+        std::replace(text.begin(), text.end(), ',', '.');
+        if (text.empty()) return false;
+        try {
+            size_t idx = 0;
+            float v = std::stof(text, &idx);
+            if (idx != text.size()) return false;
+            out = v;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void LoadSettings() {
+        const char* path = "Data\\SKSE\\Plugins\\AimAssist.ini";
+        std::ifstream file(path);
+        if (!file.is_open()) {
+            SKSE::log::info("AimAssist.ini nao encontrado, usando valores padrao.");
+            return;
+        }
+
+        std::string line;
+        while (std::getline(file, line)) {
+            line = Trim(line);
+            if (line.empty() || line[0] == ';' || line[0] == '#' || line[0] == '[') continue;
+
+            auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+
+            std::string key = Trim(line.substr(0, eq));
+            std::string val = line.substr(eq + 1);
+
+            // Remove comentário no fim da linha
+            auto comment = val.find(';');
+            if (comment != std::string::npos) val = val.substr(0, comment);
+
+            float f;
+            if (!ParseFloat(val, f)) continue;
+
+            if (key == "MaxAngleDeg") g_settings.maxAngleDeg = f;
+            else if (key == "SmoothSpeed") g_settings.smoothSpeed = f;
+            else if (key == "TargetHeight") g_settings.targetHeight = f;
+        }
+
+        // Limites de segurança
+        g_settings.maxAngleDeg = std::clamp(g_settings.maxAngleDeg, 0.5f, 90.0f);
+        g_settings.smoothSpeed = std::clamp(g_settings.smoothSpeed, 0.1f, 100.0f);
+        g_settings.targetHeight = std::clamp(g_settings.targetHeight, 0.0f, 1.2f);
+
+        SKSE::log::info("AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}",
+            g_settings.maxAngleDeg, g_settings.smoothSpeed, g_settings.targetHeight);
+    }
 
     // Verifica se o jogador está mirando com arco/besta ou carregando magia
     bool IsPlayerAiming(RE::PlayerCharacter* player) {
@@ -50,7 +123,7 @@ namespace AimAssist {
         float currentPitch = player->data.angle.x;
 
         RE::Actor* bestTarget = nullptr;
-        float bestAngleDiff = MAX_ANGLE_DEG * (RE::NI_PI / 180.0f);
+        float bestAngleDiff = g_settings.maxAngleDeg * (RE::NI_PI / 180.0f);
 
         // Varre todos os atores carregados na célula atual
         auto processLists = RE::ProcessLists::GetSingleton();
@@ -61,9 +134,9 @@ namespace AimAssist {
             if (!actor || actor == player || actor->IsDead() || actor->IsDisabled()) continue;
             if (!actor->IsHostileToActor(player)) continue;
 
-            // Mira na altura aproximada do peito/ombros do inimigo
+            // Mira na altura configurada do corpo do inimigo
             RE::NiPoint3 targetPos = actor->GetPosition();
-            targetPos.z += actor->GetHeight() * 0.75f;
+            targetPos.z += actor->GetHeight() * g_settings.targetHeight;
 
             RE::NiPoint3 dir = targetPos - camPos;
             float dist = dir.Length();
@@ -87,14 +160,14 @@ namespace AimAssist {
         // Aplica o soft-lock suave no melhor alvo encontrado
         if (bestTarget) {
             RE::NiPoint3 targetPos = bestTarget->GetPosition();
-            targetPos.z += bestTarget->GetHeight() * 0.75f;
+            targetPos.z += bestTarget->GetHeight() * g_settings.targetHeight;
             RE::NiPoint3 dir = targetPos - camPos;
 
             float targetYaw = std::atan2(dir.x, dir.y);
             float horizontalDist = std::sqrt(dir.x * dir.x + dir.y * dir.y);
             float targetPitch = -std::atan2(dir.z, horizontalDist);
 
-            float step = std::min(1.0f, SMOOTH_SPEED * delta);
+            float step = std::min(1.0f, g_settings.smoothSpeed * delta);
             player->SetRotationZ(currentYaw + NormalizeAngle(targetYaw - currentYaw) * step);
             player->SetRotationX(currentPitch + NormalizeAngle(targetPitch - currentPitch) * step);
         }
@@ -117,6 +190,7 @@ namespace AimAssist {
 
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse) {
     SKSE::Init(a_skse);
+    AimAssist::LoadSettings();
     AimAssist::Install();
     return true;
 }
