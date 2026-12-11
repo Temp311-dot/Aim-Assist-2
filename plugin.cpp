@@ -12,7 +12,8 @@ namespace AimAssist {
     struct Settings {
         float maxAngleDeg = 12.0f;        // Cone de detecção ao redor da mira (graus)
         float smoothSpeed = 8.0f;         // Força do puxão (0 = desligado)
-        float targetHeight = 0.75f;       // Altura do alvo no corpo (0.75 = peito, 0.90 = cabeça)
+        float targetHeight = 0.75f;       // Reserva: altura do alvo caso o osso não exista
+        bool aimAtHead = false;           // false = peito, true = cabeça
         float frictionStrength = 0.5f;    // Slowdown: 0 = desligado, 0.5 = metade da velocidade
         float frictionAngleDeg = 6.0f;    // Raio (graus) ao redor do inimigo onde o slowdown age
     };
@@ -78,6 +79,7 @@ namespace AimAssist {
             if (key == "MaxAngleDeg") g_settings.maxAngleDeg = f;
             else if (key == "SmoothSpeed") g_settings.smoothSpeed = f;
             else if (key == "TargetHeight") g_settings.targetHeight = f;
+            else if (key == "AimAtHead") g_settings.aimAtHead = (f >= 0.5f);
             else if (key == "FrictionStrength") g_settings.frictionStrength = f;
             else if (key == "FrictionAngleDeg") g_settings.frictionAngleDeg = f;
         }
@@ -90,9 +92,36 @@ namespace AimAssist {
         g_settings.frictionAngleDeg = std::clamp(g_settings.frictionAngleDeg, 0.5f, 90.0f);
 
         SKSE::log::info(
-            "AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}, FrictionStrength={}, FrictionAngleDeg={}",
+            "AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}, AimAtHead={}, FrictionStrength={}, FrictionAngleDeg={}",
             g_settings.maxAngleDeg, g_settings.smoothSpeed, g_settings.targetHeight,
-            g_settings.frictionStrength, g_settings.frictionAngleDeg);
+            g_settings.aimAtHead, g_settings.frictionStrength, g_settings.frictionAngleDeg);
+    }
+
+    // Ponto de mira no corpo do inimigo: usa o osso (acompanha a animação e o tamanho
+    // da criatura). Se não achar o osso, usa a altura aproximada como reserva.
+    RE::NiPoint3 GetAimPoint(RE::Actor* actor) {
+        auto root = actor->Get3D();
+        if (root) {
+            static const char* chestBones[] = {
+                "NPC Spine2 [Spn2]", "NPC Spine1 [Spn1]", "NPC Spine [Spn0]"
+            };
+            static const char* headBones[] = { "NPC Head [Head]" };
+
+            if (g_settings.aimAtHead) {
+                for (auto name : headBones) {
+                    auto node = root->GetObjectByName(name);
+                    if (node) return node->world.translate;
+                }
+            }
+            for (auto name : chestBones) {
+                auto node = root->GetObjectByName(name);
+                if (node) return node->world.translate;
+            }
+        }
+
+        RE::NiPoint3 pos = actor->GetPosition();
+        pos.z += actor->GetHeight() * g_settings.targetHeight;
+        return pos;
     }
 
     // Verifica se o jogador está mirando com arco/besta ou carregando magia
@@ -139,6 +168,7 @@ namespace AimAssist {
         float currentPitch = player->data.angle.x;
 
         RE::Actor* bestTarget = nullptr;
+        RE::NiPoint3 bestTargetPos{};
         float bestAngleDiff = g_settings.maxAngleDeg * (RE::NI_PI / 180.0f);
 
         // Varre todos os atores carregados na célula atual
@@ -150,9 +180,7 @@ namespace AimAssist {
             if (!actor || actor == player || actor->IsDead() || actor->IsDisabled()) continue;
             if (!actor->IsHostileToActor(player)) continue;
 
-            // Mira na altura configurada do corpo do inimigo
-            RE::NiPoint3 targetPos = actor->GetPosition();
-            targetPos.z += actor->GetHeight() * g_settings.targetHeight;
+            RE::NiPoint3 targetPos = GetAimPoint(actor);
 
             RE::NiPoint3 dir = targetPos - camPos;
             float dist = dir.Length();
@@ -170,6 +198,7 @@ namespace AimAssist {
             if (totalDiff < bestAngleDiff) {
                 bestAngleDiff = totalDiff;
                 bestTarget = actor;
+                bestTargetPos = targetPos;
             }
         }
 
@@ -186,9 +215,7 @@ namespace AimAssist {
             }
 
             // 2) Puxão (magnetismo) opcional: SmoothSpeed = 0 desliga
-            RE::NiPoint3 targetPos = bestTarget->GetPosition();
-            targetPos.z += bestTarget->GetHeight() * g_settings.targetHeight;
-            RE::NiPoint3 dir = targetPos - camPos;
+            RE::NiPoint3 dir = bestTargetPos - camPos;
 
             float targetYaw = std::atan2(dir.x, dir.y);
             float horizontalDist = std::sqrt(dir.x * dir.x + dir.y * dir.y);
