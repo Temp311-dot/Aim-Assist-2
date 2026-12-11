@@ -6,15 +6,22 @@
 #include <string>
 
 namespace AimAssist {
-    // Configurações (valores padrão, sobrescritos pelo .ini)
     constexpr float MAX_DISTANCE = 3500.0f;   // Alcance máximo (~50 metros no jogo)
 
+    // Configurações (valores padrão, sobrescritos pelo .ini)
     struct Settings {
-        float maxAngleDeg = 12.0f;   // Cone de detecção ao redor da mira (graus)
-        float smoothSpeed = 8.0f;    // Velocidade do "puxão" da mira
-        float targetHeight = 0.75f;  // Altura do alvo no corpo (0.75 = peito, 0.90 = cabeça)
+        float maxAngleDeg = 12.0f;        // Cone de detecção ao redor da mira (graus)
+        float smoothSpeed = 8.0f;         // Força do puxão (0 = desligado)
+        float targetHeight = 0.75f;       // Altura do alvo no corpo (0.75 = peito, 0.90 = cabeça)
+        float frictionStrength = 0.5f;    // Slowdown: 0 = desligado, 0.5 = metade da velocidade
+        float frictionAngleDeg = 6.0f;    // Raio (graus) ao redor do inimigo onde o slowdown age
     };
     inline Settings g_settings;
+
+    // Estado do frame anterior (usado pelo slowdown)
+    inline bool g_hasPrev = false;
+    inline float g_prevYaw = 0.0f;
+    inline float g_prevPitch = 0.0f;
 
     // Remove espaços no começo e no fim
     std::string Trim(const std::string& s) {
@@ -71,15 +78,21 @@ namespace AimAssist {
             if (key == "MaxAngleDeg") g_settings.maxAngleDeg = f;
             else if (key == "SmoothSpeed") g_settings.smoothSpeed = f;
             else if (key == "TargetHeight") g_settings.targetHeight = f;
+            else if (key == "FrictionStrength") g_settings.frictionStrength = f;
+            else if (key == "FrictionAngleDeg") g_settings.frictionAngleDeg = f;
         }
 
         // Limites de segurança
         g_settings.maxAngleDeg = std::clamp(g_settings.maxAngleDeg, 0.5f, 90.0f);
-        g_settings.smoothSpeed = std::clamp(g_settings.smoothSpeed, 0.1f, 100.0f);
+        g_settings.smoothSpeed = std::clamp(g_settings.smoothSpeed, 0.0f, 100.0f);
         g_settings.targetHeight = std::clamp(g_settings.targetHeight, 0.0f, 1.2f);
+        g_settings.frictionStrength = std::clamp(g_settings.frictionStrength, 0.0f, 0.95f);
+        g_settings.frictionAngleDeg = std::clamp(g_settings.frictionAngleDeg, 0.5f, 90.0f);
 
-        SKSE::log::info("AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}",
-            g_settings.maxAngleDeg, g_settings.smoothSpeed, g_settings.targetHeight);
+        SKSE::log::info(
+            "AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}, FrictionStrength={}, FrictionAngleDeg={}",
+            g_settings.maxAngleDeg, g_settings.smoothSpeed, g_settings.targetHeight,
+            g_settings.frictionStrength, g_settings.frictionAngleDeg);
     }
 
     // Verifica se o jogador está mirando com arco/besta ou carregando magia
@@ -113,7 +126,10 @@ namespace AimAssist {
     }
 
     void UpdateAimAssist(RE::PlayerCharacter* player, float delta) {
-        if (!IsPlayerAiming(player)) return;
+        if (!IsPlayerAiming(player)) {
+            g_hasPrev = false;
+            return;
+        }
 
         auto camera = RE::PlayerCamera::GetSingleton();
         if (!camera || !camera->cameraRoot) return;
@@ -157,8 +173,19 @@ namespace AimAssist {
             }
         }
 
-        // Aplica o soft-lock suave no melhor alvo encontrado
+        float yaw = currentYaw;
+        float pitch = currentPitch;
+
         if (bestTarget) {
+            // 1) Friction: devolve parte do giro que o jogador acabou de fazer
+            if (g_hasPrev && g_settings.frictionStrength > 0.0f &&
+                bestAngleDiff < g_settings.frictionAngleDeg * (RE::NI_PI / 180.0f)) {
+                float keep = 1.0f - g_settings.frictionStrength;
+                yaw = g_prevYaw + NormalizeAngle(currentYaw - g_prevYaw) * keep;
+                pitch = g_prevPitch + NormalizeAngle(currentPitch - g_prevPitch) * keep;
+            }
+
+            // 2) Puxão (magnetismo) opcional: SmoothSpeed = 0 desliga
             RE::NiPoint3 targetPos = bestTarget->GetPosition();
             targetPos.z += bestTarget->GetHeight() * g_settings.targetHeight;
             RE::NiPoint3 dir = targetPos - camPos;
@@ -168,9 +195,16 @@ namespace AimAssist {
             float targetPitch = -std::atan2(dir.z, horizontalDist);
 
             float step = std::min(1.0f, g_settings.smoothSpeed * delta);
-            player->SetRotationZ(currentYaw + NormalizeAngle(targetYaw - currentYaw) * step);
-            player->SetRotationX(currentPitch + NormalizeAngle(targetPitch - currentPitch) * step);
+            yaw += NormalizeAngle(targetYaw - yaw) * step;
+            pitch += NormalizeAngle(targetPitch - pitch) * step;
+
+            player->SetRotationZ(yaw);
+            player->SetRotationX(pitch);
         }
+
+        g_prevYaw = yaw;
+        g_prevPitch = pitch;
+        g_hasPrev = true;
     }
 
     // Hook na função Update do PlayerCharacter
