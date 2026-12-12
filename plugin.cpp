@@ -10,14 +10,14 @@ namespace AimAssist {
 
     // Configurações (valores padrão, sobrescritos pelo .ini)
     struct Settings {
-        float maxAngleDeg = 12.0f;        // Cone de detecção ao redor da mira (graus)
-        float smoothSpeed = 8.0f;         // Força do puxão (0 = desligado)
-        float targetHeight = 0.75f;       // Reserva: altura do alvo caso o osso não exista
-        bool aimAtHead = false;           // false = peito, true = cabeça
-        float frictionStrength = 0.5f;    // Slowdown: 0 = desligado, 0.5 = metade da velocidade
-        float frictionAngleDeg = 6.0f;    // Raio (graus) ao redor do inimigo onde o slowdown age
-		bool dragonUseBodyCenter = true;  // dragões: mira no centro do corpo
-        float dragonHeightOffset = 0.0f;  // ajuste fino (unidades do jogo): + sobe, - desce
+        float maxAngleDeg = 12.0f;          // Cone de detecção ao redor da mira (graus)
+        float smoothSpeed = 8.0f;           // Força do puxão (0 = desligado)
+        float targetHeight = 0.75f;         // Reserva: altura do alvo caso o osso não exista
+        bool aimAtHead = false;             // false = peito, true = cabeça
+        float frictionStrength = 0.5f;      // Slowdown: 0 = desligado, 0.5 = metade da velocidade
+        float frictionAngleDeg = 6.0f;      // Raio (graus) ao redor do inimigo onde o slowdown age
+        bool dragonUseBodyCenter = true;    // Dragões: mira no centro do corpo
+        float dragonHeightOffset = 0.0f;    // Ajuste fino da altura nos dragões (+ sobe, - desce)
     };
     inline Settings g_settings;
 
@@ -84,7 +84,7 @@ namespace AimAssist {
             else if (key == "AimAtHead") g_settings.aimAtHead = (f >= 0.5f);
             else if (key == "FrictionStrength") g_settings.frictionStrength = f;
             else if (key == "FrictionAngleDeg") g_settings.frictionAngleDeg = f;
-			else if (key == "DragonUseBodyCenter") g_settings.dragonUseBodyCenter = (f >= 0.5f);
+            else if (key == "DragonUseBodyCenter") g_settings.dragonUseBodyCenter = (f >= 0.5f);
             else if (key == "DragonHeightOffset") g_settings.dragonHeightOffset = f;
         }
 
@@ -94,18 +94,34 @@ namespace AimAssist {
         g_settings.targetHeight = std::clamp(g_settings.targetHeight, 0.0f, 1.2f);
         g_settings.frictionStrength = std::clamp(g_settings.frictionStrength, 0.0f, 0.95f);
         g_settings.frictionAngleDeg = std::clamp(g_settings.frictionAngleDeg, 0.5f, 90.0f);
-		g_settings.dragonHeightOffset = std::clamp(g_settings.dragonHeightOffset, -300.0f, 300.0f);
+        g_settings.dragonHeightOffset = std::clamp(g_settings.dragonHeightOffset, -300.0f, 300.0f);
 
         SKSE::log::info(
-            "AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}, AimAtHead={}, FrictionStrength={}, FrictionAngleDeg={}",
+            "AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}, AimAtHead={}, "
+            "FrictionStrength={}, FrictionAngleDeg={}, DragonUseBodyCenter={}, DragonHeightOffset={}",
             g_settings.maxAngleDeg, g_settings.smoothSpeed, g_settings.targetHeight,
-            g_settings.aimAtHead, g_settings.frictionStrength, g_settings.frictionAngleDeg);
+            g_settings.aimAtHead, g_settings.frictionStrength, g_settings.frictionAngleDeg,
+            g_settings.dragonUseBodyCenter, g_settings.dragonHeightOffset);
     }
 
-    // Ponto de mira no corpo do inimigo: usa o osso (acompanha a animação e o tamanho
-    // da criatura). Se não achar o osso, usa a altura aproximada como reserva.
+    // Verifica se o ator é um dragão (pela palavra-chave da raça)
+    bool IsDragon(RE::Actor* actor) {
+        auto race = actor->GetRace();
+        return race && race->HasKeywordString("ActorTypeDragon");
+    }
+
+    // Ponto de mira no corpo do inimigo.
+    // - Dragões: centro do volume do modelo 3D (o esqueleto deles não segue o de humanoides)
+    // - Outros: osso do peito/cabeça (acompanha a animação). Se não achar, usa a altura aproximada.
     RE::NiPoint3 GetAimPoint(RE::Actor* actor) {
         auto root = actor->Get3D();
+
+        if (root && g_settings.dragonUseBodyCenter && IsDragon(actor)) {
+            RE::NiPoint3 center = root->worldBound.center;
+            center.z += g_settings.dragonHeightOffset;
+            return center;
+        }
+
         if (root) {
             static const char* chestBones[] = {
                 "NPC Spine2 [Spn2]", "NPC Spine1 [Spn1]", "NPC Spine [Spn0]"
@@ -187,38 +203,25 @@ namespace AimAssist {
 
             RE::NiPoint3 targetPos = GetAimPoint(actor);
 
-                RE::NiPoint3 GetAimPoint(RE::Actor* actor) {
-        auto root = actor->Get3D();
+            RE::NiPoint3 dir = targetPos - camPos;
+            float dist = dir.Length();
+            if (dist > MAX_DISTANCE || dist < 50.0f) continue;
 
-        // Dragões: centro do corpo (o esqueleto deles não segue o de humanoides)
-        if (root && g_settings.dragonUseBodyCenter && actor->HasKeywordString("ActorTypeDragon")) {
-            RE::NiPoint3 center = root->worldBound.center;
-            center.z += g_settings.dragonHeightOffset;
-            return center;
-        }
+            // Converte vetor direção para ângulos Yaw (Z) e Pitch (X) do Skyrim
+            float targetYaw = std::atan2(dir.x, dir.y);
+            float horizontalDist = std::sqrt(dir.x * dir.x + dir.y * dir.y);
+            float targetPitch = -std::atan2(dir.z, horizontalDist);
 
-        if (root) {
-            static const char* chestBones[] = {
-                "NPC Spine2 [Spn2]", "NPC Spine1 [Spn1]", "NPC Spine [Spn0]"
-            };
-            static const char* headBones[] = { "NPC Head [Head]" };
+            float diffYaw = std::abs(NormalizeAngle(targetYaw - currentYaw));
+            float diffPitch = std::abs(NormalizeAngle(targetPitch - currentPitch));
+            float totalDiff = std::sqrt(diffYaw * diffYaw + diffPitch * diffPitch);
 
-            if (g_settings.aimAtHead) {
-                for (auto name : headBones) {
-                    auto node = root->GetObjectByName(name);
-                    if (node) return node->world.translate;
-                }
-            }
-            for (auto name : chestBones) {
-                auto node = root->GetObjectByName(name);
-                if (node) return node->world.translate;
+            if (totalDiff < bestAngleDiff) {
+                bestAngleDiff = totalDiff;
+                bestTarget = actor;
+                bestTargetPos = targetPos;
             }
         }
-
-        RE::NiPoint3 pos = actor->GetPosition();
-        pos.z += actor->GetHeight() * g_settings.targetHeight;
-        return pos;
-    }
 
         float yaw = currentYaw;
         float pitch = currentPitch;
