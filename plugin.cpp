@@ -22,6 +22,7 @@ namespace AimAssist {
         float lockInputScale = 0.6f;        // Velocidade do stick enquanto travado (1 = normal)
         float lockMaxOffsetDeg = 10.0f;     // Distância máxima que dá para se afastar do centro
         float lockPullSpeed = 8.0f;         // Puxão inicial até o centro (só antes do 1º ajuste)
+        int magicAimMode = 1;               // 0 = qualquer magia, 1 = só projéteis, 2 = qualquer magia mirada
     };
     inline Settings g_settings;
 
@@ -108,6 +109,7 @@ namespace AimAssist {
             else if (key == "LockInputScale") g_settings.lockInputScale = f;
             else if (key == "LockMaxOffsetDeg") g_settings.lockMaxOffsetDeg = f;
             else if (key == "LockPullSpeed") g_settings.lockPullSpeed = f;
+            else if (key == "MagicAimMode") g_settings.magicAimMode = static_cast<int>(f);
         }
 
         // Limites de segurança
@@ -120,16 +122,17 @@ namespace AimAssist {
         g_settings.lockInputScale = std::clamp(g_settings.lockInputScale, 0.05f, 1.0f);
         g_settings.lockMaxOffsetDeg = std::clamp(g_settings.lockMaxOffsetDeg, 1.0f, 45.0f);
         g_settings.lockPullSpeed = std::clamp(g_settings.lockPullSpeed, 0.0f, 100.0f);
+        g_settings.magicAimMode = std::clamp(g_settings.magicAimMode, 0, 2);
 
         SKSE::log::info(
             "AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}, AimAtHead={}, "
             "FrictionStrength={}, FrictionAngleDeg={}, DragonUseBodyCenter={}, DragonHeightOffset={}, "
-            "LockMode={}, LockInputScale={}, LockMaxOffsetDeg={}, LockPullSpeed={}",
+            "LockMode={}, LockInputScale={}, LockMaxOffsetDeg={}, LockPullSpeed={}, MagicAimMode={}",
             g_settings.maxAngleDeg, g_settings.smoothSpeed, g_settings.targetHeight,
             g_settings.aimAtHead, g_settings.frictionStrength, g_settings.frictionAngleDeg,
             g_settings.dragonUseBodyCenter, g_settings.dragonHeightOffset,
             g_settings.lockMode, g_settings.lockInputScale, g_settings.lockMaxOffsetDeg,
-            g_settings.lockPullSpeed);
+            g_settings.lockPullSpeed, g_settings.magicAimMode);
     }
 
     // Verifica se o ator é um dragão (pela palavra-chave da raça)
@@ -171,6 +174,18 @@ namespace AimAssist {
         return pos;
     }
 
+    // Decide se a magia na mão conta como "mirando", conforme MagicAimMode
+    bool SpellCountsForAim(RE::MagicItem* spell) {
+        if (g_settings.magicAimMode == 0) return true;   // qualquer magia
+        if (!spell) return false;
+        if (spell->GetDelivery() != RE::MagicSystem::Delivery::kAimed) return false;
+        if (g_settings.magicAimMode == 1) {
+            // só projéteis: mirada + dispara e esquece
+            return spell->GetCastingType() == RE::MagicSystem::CastingType::kFireAndForget;
+        }
+        return true;   // modo 2: qualquer magia mirada (inclui contínuas)
+    }
+
     // Verifica se o jogador está mirando com arco/besta ou carregando magia
     bool IsPlayerAiming(RE::PlayerCharacter* player) {
         if (!player) return false;
@@ -183,10 +198,11 @@ namespace AimAssist {
             return true;
         }
 
-        // 2. Checa se está carregando/preparando uma magia em qualquer mão
+        // 2. Checa se está preparando uma magia do tipo escolhido em qualquer mão
         for (int i = 0; i < 2; ++i) {
             auto caster = player->GetMagicCaster(static_cast<RE::MagicSystem::CastingSource>(i));
-            if (caster && caster->state.underlying() != 0) {
+            if (caster && caster->state.underlying() != 0 &&
+                SpellCountsForAim(caster->currentSpell)) {
                 return true;
             }
         }
