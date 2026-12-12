@@ -16,6 +16,8 @@ namespace AimAssist {
         bool aimAtHead = false;           // false = peito, true = cabeça
         float frictionStrength = 0.5f;    // Slowdown: 0 = desligado, 0.5 = metade da velocidade
         float frictionAngleDeg = 6.0f;    // Raio (graus) ao redor do inimigo onde o slowdown age
+		bool dragonUseBodyCenter = true;  // dragões: mira no centro do corpo
+        float dragonHeightOffset = 0.0f;  // ajuste fino (unidades do jogo): + sobe, - desce
     };
     inline Settings g_settings;
 
@@ -82,6 +84,8 @@ namespace AimAssist {
             else if (key == "AimAtHead") g_settings.aimAtHead = (f >= 0.5f);
             else if (key == "FrictionStrength") g_settings.frictionStrength = f;
             else if (key == "FrictionAngleDeg") g_settings.frictionAngleDeg = f;
+			else if (key == "DragonUseBodyCenter") g_settings.dragonUseBodyCenter = (f >= 0.5f);
+            else if (key == "DragonHeightOffset") g_settings.dragonHeightOffset = f;
         }
 
         // Limites de segurança
@@ -90,6 +94,7 @@ namespace AimAssist {
         g_settings.targetHeight = std::clamp(g_settings.targetHeight, 0.0f, 1.2f);
         g_settings.frictionStrength = std::clamp(g_settings.frictionStrength, 0.0f, 0.95f);
         g_settings.frictionAngleDeg = std::clamp(g_settings.frictionAngleDeg, 0.5f, 90.0f);
+		g_settings.dragonHeightOffset = std::clamp(g_settings.dragonHeightOffset, -300.0f, 300.0f);
 
         SKSE::log::info(
             "AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}, AimAtHead={}, FrictionStrength={}, FrictionAngleDeg={}",
@@ -182,25 +187,38 @@ namespace AimAssist {
 
             RE::NiPoint3 targetPos = GetAimPoint(actor);
 
-            RE::NiPoint3 dir = targetPos - camPos;
-            float dist = dir.Length();
-            if (dist > MAX_DISTANCE || dist < 50.0f) continue;
+                RE::NiPoint3 GetAimPoint(RE::Actor* actor) {
+        auto root = actor->Get3D();
 
-            // Converte vetor direção para ângulos Yaw (Z) e Pitch (X) do Skyrim
-            float targetYaw = std::atan2(dir.x, dir.y);
-            float horizontalDist = std::sqrt(dir.x * dir.x + dir.y * dir.y);
-            float targetPitch = -std::atan2(dir.z, horizontalDist);
+        // Dragões: centro do corpo (o esqueleto deles não segue o de humanoides)
+        if (root && g_settings.dragonUseBodyCenter && actor->HasKeywordString("ActorTypeDragon")) {
+            RE::NiPoint3 center = root->worldBound.center;
+            center.z += g_settings.dragonHeightOffset;
+            return center;
+        }
 
-            float diffYaw = std::abs(NormalizeAngle(targetYaw - currentYaw));
-            float diffPitch = std::abs(NormalizeAngle(targetPitch - currentPitch));
-            float totalDiff = std::sqrt(diffYaw * diffYaw + diffPitch * diffPitch);
+        if (root) {
+            static const char* chestBones[] = {
+                "NPC Spine2 [Spn2]", "NPC Spine1 [Spn1]", "NPC Spine [Spn0]"
+            };
+            static const char* headBones[] = { "NPC Head [Head]" };
 
-            if (totalDiff < bestAngleDiff) {
-                bestAngleDiff = totalDiff;
-                bestTarget = actor;
-                bestTargetPos = targetPos;
+            if (g_settings.aimAtHead) {
+                for (auto name : headBones) {
+                    auto node = root->GetObjectByName(name);
+                    if (node) return node->world.translate;
+                }
+            }
+            for (auto name : chestBones) {
+                auto node = root->GetObjectByName(name);
+                if (node) return node->world.translate;
             }
         }
+
+        RE::NiPoint3 pos = actor->GetPosition();
+        pos.z += actor->GetHeight() * g_settings.targetHeight;
+        return pos;
+    }
 
         float yaw = currentYaw;
         float pitch = currentPitch;
