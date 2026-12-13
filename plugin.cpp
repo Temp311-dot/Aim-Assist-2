@@ -411,4 +411,90 @@ namespace AimAssist {
 
         for (auto& handle : processLists->highActorHandles) {
             auto actor = handle.get().get();
-            if (!actor || actor == player || actor->IsDead() ||
+            if (!actor || actor == player || actor->IsDead() || actor->IsDisabled()) continue;
+            if (!actor->IsHostileToActor(player)) continue;
+
+            RE::NiPoint3 targetPos = GetAimPoint(actor);
+            float targetYaw = 0.0f, targetPitch = 0.0f, dist = 0.0f;
+            if (!AnglesTo(camPos, targetPos, targetYaw, targetPitch, dist)) continue;
+
+            float diffYaw = std::abs(NormalizeAngle(targetYaw - currentYaw));
+            float diffPitch = std::abs(NormalizeAngle(targetPitch - currentPitch));
+            float totalDiff = std::sqrt(diffYaw * diffYaw + diffPitch * diffPitch);
+
+            if (totalDiff < bestAngleDiff) {
+                if (!HasLOS(player, actor)) continue;
+                bestAngleDiff = totalDiff;
+                bestTarget = actor;
+                bestTargetPos = targetPos;
+            }
+        }
+
+        float yaw = currentYaw;
+        float pitch = currentPitch;
+
+        if (bestTarget) {
+            // 1) Friction: devolve parte do giro que o jogador acabou de fazer
+            if (g_hasPrev && g_settings.frictionStrength > 0.0f &&
+                bestAngleDiff < g_settings.frictionAngleDeg * (RE::NI_PI / 180.0f)) {
+                float keep = 1.0f - g_settings.frictionStrength;
+                yaw = g_prevYaw + NormalizeAngle(currentYaw - g_prevYaw) * keep;
+                pitch = g_prevPitch + NormalizeAngle(currentPitch - g_prevPitch) * keep;
+            }
+
+            // 2) Puxão (magnetismo) opcional: SmoothSpeed = 0 desliga
+            float targetYaw = 0.0f, targetPitch = 0.0f, dist = 0.0f;
+            if (AnglesTo(camPos, bestTargetPos, targetYaw, targetPitch, dist)) {
+                float step = std::min(1.0f, g_settings.smoothSpeed * delta);
+                yaw += NormalizeAngle(targetYaw - yaw) * step;
+                pitch += NormalizeAngle(targetPitch - pitch) * step;
+            }
+
+            player->SetRotationZ(yaw);
+            player->SetRotationX(pitch);
+        }
+
+        g_prevYaw = yaw;
+        g_prevPitch = pitch;
+        g_hasPrev = true;
+    }
+
+    void UpdateAimAssist(RE::PlayerCharacter* player, float delta) {
+        if (!IsPlayerAiming(player)) {
+            ResetLock();
+            return;
+        }
+
+        auto camera = RE::PlayerCamera::GetSingleton();
+        if (!camera || !camera->cameraRoot) return;
+
+        RE::NiPoint3 camPos = camera->cameraRoot->world.translate;
+
+        if (g_settings.lockMode) {
+            UpdateLock(player, delta, camPos);
+        } else {
+            UpdateClassic(player, delta, camPos);
+        }
+    }
+
+    // Hook na função Update do PlayerCharacter
+    struct PlayerUpdateHook {
+        static void thunk(RE::PlayerCharacter* a_this, float a_delta) {
+            func(a_this, a_delta);
+            UpdateAimAssist(a_this, a_delta);
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    void Install() {
+        REL::Relocation<std::uintptr_t> playerVtbl{ RE::VTABLE_PlayerCharacter[0] };
+        PlayerUpdateHook::func = playerVtbl.write_vfunc(0xAD, PlayerUpdateHook::thunk);
+    }
+}
+
+SKSEPluginLoad(const SKSE::LoadInterface* a_skse) {
+    SKSE::Init(a_skse);
+    AimAssist::LoadSettings();
+    AimAssist::Install();
+    return true;
+}
