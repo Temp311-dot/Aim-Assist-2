@@ -20,9 +20,13 @@ namespace AimAssist {
         float dragonHeightOffset = 0.0f;    // Ajuste fino da altura nos dragões
         bool lockMode = true;               // true = lock com offset, false = modo clássico
         float lockInputScale = 0.6f;        // Velocidade do stick enquanto travado (1 = normal)
-        float lockMaxOffsetDeg = 10.0f;     // Distância máxima que dá para se afastar do centro
+        float lockMaxOffsetDeg = 10.0f;     // Distância máxima do centro (e ponto de "escapar")
         float lockPullSpeed = 8.0f;         // Puxão inicial até o centro (só antes do 1º ajuste)
         int magicAimMode = 1;               // 0 = qualquer magia, 1 = só projéteis, 2 = qualquer magia mirada
+        bool lockBreakAway = true;          // Empurrar o stick além do limite solta o lock
+        bool requireLineOfSight = true;     // Só trava em alvos que o jogador enxerga
+        float lockLosGraceSec = 0.5f;       // Tempo sem visão antes de soltar o lock
+        float lockMaxPitchDeg = 45.0f;      // Inclinação máxima (cima/baixo) para travar
     };
     inline Settings g_settings;
 
@@ -33,16 +37,21 @@ namespace AimAssist {
 
     // Estado do lock
     inline RE::FormID g_lockId = 0;
+    inline RE::FormID g_ignoreId = 0;       // alvo solto: ignorado até soltar o arco
     inline float g_offYaw = 0.0f;
     inline float g_offPitch = 0.0f;
     inline bool g_userAdjusted = false;
+    inline float g_noLosTime = 0.0f;
 
-    void ResetLock() {
+    // keepIgnore = true mantém o alvo ignorado (usado ao escapar do lock)
+    void ResetLock(bool keepIgnore = false) {
         g_lockId = 0;
         g_offYaw = 0.0f;
         g_offPitch = 0.0f;
         g_userAdjusted = false;
+        g_noLosTime = 0.0f;
         g_hasPrev = false;
+        if (!keepIgnore) g_ignoreId = 0;
     }
 
     // Remove espaços no começo e no fim
@@ -110,6 +119,10 @@ namespace AimAssist {
             else if (key == "LockMaxOffsetDeg") g_settings.lockMaxOffsetDeg = f;
             else if (key == "LockPullSpeed") g_settings.lockPullSpeed = f;
             else if (key == "MagicAimMode") g_settings.magicAimMode = static_cast<int>(f);
+            else if (key == "LockBreakAway") g_settings.lockBreakAway = (f >= 0.5f);
+            else if (key == "RequireLineOfSight") g_settings.requireLineOfSight = (f >= 0.5f);
+            else if (key == "LockLosGraceSec") g_settings.lockLosGraceSec = f;
+            else if (key == "LockMaxPitchDeg") g_settings.lockMaxPitchDeg = f;
         }
 
         // Limites de segurança
@@ -123,16 +136,21 @@ namespace AimAssist {
         g_settings.lockMaxOffsetDeg = std::clamp(g_settings.lockMaxOffsetDeg, 1.0f, 45.0f);
         g_settings.lockPullSpeed = std::clamp(g_settings.lockPullSpeed, 0.0f, 100.0f);
         g_settings.magicAimMode = std::clamp(g_settings.magicAimMode, 0, 2);
+        g_settings.lockLosGraceSec = std::clamp(g_settings.lockLosGraceSec, 0.0f, 5.0f);
+        g_settings.lockMaxPitchDeg = std::clamp(g_settings.lockMaxPitchDeg, 5.0f, 89.0f);
 
         SKSE::log::info(
             "AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}, AimAtHead={}, "
             "FrictionStrength={}, FrictionAngleDeg={}, DragonUseBodyCenter={}, DragonHeightOffset={}, "
-            "LockMode={}, LockInputScale={}, LockMaxOffsetDeg={}, LockPullSpeed={}, MagicAimMode={}",
+            "LockMode={}, LockInputScale={}, LockMaxOffsetDeg={}, LockPullSpeed={}, MagicAimMode={}, "
+            "LockBreakAway={}, RequireLineOfSight={}, LockLosGraceSec={}, LockMaxPitchDeg={}",
             g_settings.maxAngleDeg, g_settings.smoothSpeed, g_settings.targetHeight,
             g_settings.aimAtHead, g_settings.frictionStrength, g_settings.frictionAngleDeg,
             g_settings.dragonUseBodyCenter, g_settings.dragonHeightOffset,
             g_settings.lockMode, g_settings.lockInputScale, g_settings.lockMaxOffsetDeg,
-            g_settings.lockPullSpeed, g_settings.magicAimMode);
+            g_settings.lockPullSpeed, g_settings.magicAimMode,
+            g_settings.lockBreakAway, g_settings.requireLineOfSight,
+            g_settings.lockLosGraceSec, g_settings.lockMaxPitchDeg);
     }
 
     // Verifica se o ator é um dragão (pela palavra-chave da raça)
@@ -172,6 +190,14 @@ namespace AimAssist {
         RE::NiPoint3 pos = actor->GetPosition();
         pos.z += actor->GetHeight() * g_settings.targetHeight;
         return pos;
+    }
+
+    // O jogador enxerga este ator? (se a opção estiver desligada, sempre true)
+    bool HasLOS(RE::PlayerCharacter* player, RE::Actor* actor) {
+        if (!g_settings.requireLineOfSight) return true;
+        bool los = true;
+        bool ok = player->HasLineOfSight(actor, los);
+        return ok && los;
     }
 
     // Decide se a magia na mão conta como "mirando", conforme MagicAimMode
@@ -236,12 +262,14 @@ namespace AimAssist {
         auto processLists = RE::ProcessLists::GetSingleton();
         if (!processLists) return nullptr;
 
+        const float maxPitch = g_settings.lockMaxPitchDeg * (RE::NI_PI / 180.0f);
         RE::Actor* best = nullptr;
         float bestDiff = maxDiff;
 
         for (auto& handle : processLists->highActorHandles) {
             auto actor = handle.get().get();
             if (!actor || actor == player || actor->IsDead() || actor->IsDisabled()) continue;
+            if (g_ignoreId != 0 && actor->GetFormID() == g_ignoreId) continue;
             if (!actor->IsHostileToActor(player)) continue;
 
             RE::NiPoint3 pos = GetAimPoint(actor);
@@ -253,6 +281,8 @@ namespace AimAssist {
             float total = std::sqrt(dYaw * dYaw + dPitch * dPitch);
 
             if (total < bestDiff) {
+                if (std::abs(tPitch) > maxPitch) continue;   // muito acima ou abaixo
+                if (!HasLOS(player, actor)) continue;        // sem linha de visão
                 bestDiff = total;
                 best = actor;
                 outPos = pos;
@@ -274,6 +304,20 @@ namespace AimAssist {
             if (!target || target->IsDead() || target->IsDisabled() || !target->Is3DLoaded()) {
                 target = nullptr;
                 ResetLock();
+            }
+        }
+
+        // 1b) Perdeu a visão por muito tempo? Solta e ignora este alvo.
+        if (target) {
+            if (!HasLOS(player, target)) {
+                g_noLosTime += delta;
+                if (g_noLosTime > g_settings.lockLosGraceSec) {
+                    g_ignoreId = g_lockId;
+                    ResetLock(true);
+                    target = nullptr;
+                }
+            } else {
+                g_noLosTime = 0.0f;
             }
         }
 
@@ -301,6 +345,7 @@ namespace AimAssist {
             g_offYaw = NormalizeAngle(curYaw - tYaw);
             g_offPitch = NormalizeAngle(curPitch - tPitch);
             g_userAdjusted = false;
+            g_noLosTime = 0.0f;
             g_prevYaw = curYaw;
             g_prevPitch = curPitch;
             g_hasPrev = true;
@@ -323,10 +368,19 @@ namespace AimAssist {
             g_offPitch -= g_offPitch * s;
         }
 
-        // 5) Limita o quanto dá para se afastar do centro
+        // 5) Limite de offset: escapa do lock (BreakAway) ou segura no limite
         float magOff = std::sqrt(g_offYaw * g_offYaw + g_offPitch * g_offPitch);
         float maxOff = g_settings.lockMaxOffsetDeg * rad;
         if (magOff > maxOff && magOff > 0.0f) {
+            if (g_settings.lockBreakAway && g_userAdjusted) {
+                // Solta o alvo: a mira fica livre e este alvo é ignorado até soltar o arco
+                g_ignoreId = g_lockId;
+                ResetLock(true);
+                g_prevYaw = curYaw;
+                g_prevPitch = curPitch;
+                g_hasPrev = true;
+                return;
+            }
             float k = maxOff / magOff;
             g_offYaw *= k;
             g_offPitch *= k;
@@ -357,89 +411,4 @@ namespace AimAssist {
 
         for (auto& handle : processLists->highActorHandles) {
             auto actor = handle.get().get();
-            if (!actor || actor == player || actor->IsDead() || actor->IsDisabled()) continue;
-            if (!actor->IsHostileToActor(player)) continue;
-
-            RE::NiPoint3 targetPos = GetAimPoint(actor);
-            float targetYaw = 0.0f, targetPitch = 0.0f, dist = 0.0f;
-            if (!AnglesTo(camPos, targetPos, targetYaw, targetPitch, dist)) continue;
-
-            float diffYaw = std::abs(NormalizeAngle(targetYaw - currentYaw));
-            float diffPitch = std::abs(NormalizeAngle(targetPitch - currentPitch));
-            float totalDiff = std::sqrt(diffYaw * diffYaw + diffPitch * diffPitch);
-
-            if (totalDiff < bestAngleDiff) {
-                bestAngleDiff = totalDiff;
-                bestTarget = actor;
-                bestTargetPos = targetPos;
-            }
-        }
-
-        float yaw = currentYaw;
-        float pitch = currentPitch;
-
-        if (bestTarget) {
-            // 1) Friction: devolve parte do giro que o jogador acabou de fazer
-            if (g_hasPrev && g_settings.frictionStrength > 0.0f &&
-                bestAngleDiff < g_settings.frictionAngleDeg * (RE::NI_PI / 180.0f)) {
-                float keep = 1.0f - g_settings.frictionStrength;
-                yaw = g_prevYaw + NormalizeAngle(currentYaw - g_prevYaw) * keep;
-                pitch = g_prevPitch + NormalizeAngle(currentPitch - g_prevPitch) * keep;
-            }
-
-            // 2) Puxão (magnetismo) opcional: SmoothSpeed = 0 desliga
-            float targetYaw = 0.0f, targetPitch = 0.0f, dist = 0.0f;
-            if (AnglesTo(camPos, bestTargetPos, targetYaw, targetPitch, dist)) {
-                float step = std::min(1.0f, g_settings.smoothSpeed * delta);
-                yaw += NormalizeAngle(targetYaw - yaw) * step;
-                pitch += NormalizeAngle(targetPitch - pitch) * step;
-            }
-
-            player->SetRotationZ(yaw);
-            player->SetRotationX(pitch);
-        }
-
-        g_prevYaw = yaw;
-        g_prevPitch = pitch;
-        g_hasPrev = true;
-    }
-
-    void UpdateAimAssist(RE::PlayerCharacter* player, float delta) {
-        if (!IsPlayerAiming(player)) {
-            ResetLock();
-            return;
-        }
-
-        auto camera = RE::PlayerCamera::GetSingleton();
-        if (!camera || !camera->cameraRoot) return;
-
-        RE::NiPoint3 camPos = camera->cameraRoot->world.translate;
-
-        if (g_settings.lockMode) {
-            UpdateLock(player, delta, camPos);
-        } else {
-            UpdateClassic(player, delta, camPos);
-        }
-    }
-
-    // Hook na função Update do PlayerCharacter
-    struct PlayerUpdateHook {
-        static void thunk(RE::PlayerCharacter* a_this, float a_delta) {
-            func(a_this, a_delta);
-            UpdateAimAssist(a_this, a_delta);
-        }
-        static inline REL::Relocation<decltype(thunk)> func;
-    };
-
-    void Install() {
-        REL::Relocation<std::uintptr_t> playerVtbl{ RE::VTABLE_PlayerCharacter[0] };
-        PlayerUpdateHook::func = playerVtbl.write_vfunc(0xAD, PlayerUpdateHook::thunk);
-    }
-}
-
-SKSEPluginLoad(const SKSE::LoadInterface* a_skse) {
-    SKSE::Init(a_skse);
-    AimAssist::LoadSettings();
-    AimAssist::Install();
-    return true;
-}
+            if (!actor || actor == player || actor->IsDead() ||
