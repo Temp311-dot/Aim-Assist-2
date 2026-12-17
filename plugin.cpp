@@ -13,6 +13,7 @@ namespace AimAssist {
     constexpr float ARROW_GRAVITY = 470.0f;      // Aceleração da queda da flecha (estimativa)
     constexpr float MAX_LEAD_TIME = 1.5f;        // Nunca mira mais que 1,5 s à frente
     constexpr float MAX_TARGET_SPEED = 2500.0f;  // Velocidade máxima considerada do alvo
+    constexpr float INPUT_DEADZONE = 0.0006f;    // Giro mínimo (rad/frame) contado como ajuste do jogador
 
     // Configurações (valores padrão, sobrescritos pelo .ini)
     struct Settings {
@@ -37,6 +38,7 @@ namespace AimAssist {
         float arrowDropComp = 1.0f;         // Flechas: compensação da queda (0 = desligada)
         float arrowSpeed = 4500.0f;         // Flechas: velocidade estimada (unidades/s)
         float magicPredictionStrength = 0.0f; // Magias: adiantamento (0 = como antes)
+        float lockTargetSmoothing = 25.0f;  // Suavização do alvo (0 = desligada, maior = mais rápido)
     };
     inline Settings g_settings;
 
@@ -52,6 +54,11 @@ namespace AimAssist {
     inline float g_offPitch = 0.0f;
     inline bool g_userAdjusted = false;
     inline float g_noLosTime = 0.0f;
+
+    // Suavização do ângulo-alvo
+    inline bool g_smValid = false;
+    inline float g_smYaw = 0.0f;
+    inline float g_smPitch = 0.0f;
 
     // Estado da prediction
     inline bool g_isBow = true;             // true = arco/besta, false = magia
@@ -75,6 +82,7 @@ namespace AimAssist {
         g_userAdjusted = false;
         g_noLosTime = 0.0f;
         g_hasPrev = false;
+        g_smValid = false;
         if (!keepIgnore) g_ignoreId = 0;
         ResetVelocity();
     }
@@ -152,6 +160,7 @@ namespace AimAssist {
             else if (key == "ArrowDropComp") g_settings.arrowDropComp = f;
             else if (key == "ArrowSpeed") g_settings.arrowSpeed = f;
             else if (key == "MagicPredictionStrength") g_settings.magicPredictionStrength = f;
+            else if (key == "LockTargetSmoothing") g_settings.lockTargetSmoothing = f;
         }
 
         // Limites de segurança
@@ -171,13 +180,15 @@ namespace AimAssist {
         g_settings.arrowDropComp = std::clamp(g_settings.arrowDropComp, 0.0f, 3.0f);
         g_settings.arrowSpeed = std::clamp(g_settings.arrowSpeed, 500.0f, 20000.0f);
         g_settings.magicPredictionStrength = std::clamp(g_settings.magicPredictionStrength, 0.0f, 2.0f);
+        g_settings.lockTargetSmoothing = std::clamp(g_settings.lockTargetSmoothing, 0.0f, 100.0f);
 
         SKSE::log::info(
             "AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}, AimAtHead={}, "
             "FrictionStrength={}, FrictionAngleDeg={}, DragonUseBodyCenter={}, DragonHeightOffset={}, "
             "LockMode={}, LockInputScale={}, LockMaxOffsetDeg={}, LockPullSpeed={}, MagicAimMode={}, "
             "LockBreakAway={}, RequireLineOfSight={}, LockLosGraceSec={}, LockMaxPitchDeg={}, "
-            "ArrowPredictionStrength={}, ArrowDropComp={}, ArrowSpeed={}, MagicPredictionStrength={}",
+            "ArrowPredictionStrength={}, ArrowDropComp={}, ArrowSpeed={}, MagicPredictionStrength={}, "
+            "LockTargetSmoothing={}",
             g_settings.maxAngleDeg, g_settings.smoothSpeed, g_settings.targetHeight,
             g_settings.aimAtHead, g_settings.frictionStrength, g_settings.frictionAngleDeg,
             g_settings.dragonUseBodyCenter, g_settings.dragonHeightOffset,
@@ -186,7 +197,8 @@ namespace AimAssist {
             g_settings.lockBreakAway, g_settings.requireLineOfSight,
             g_settings.lockLosGraceSec, g_settings.lockMaxPitchDeg,
             g_settings.arrowPredictionStrength, g_settings.arrowDropComp,
-            g_settings.arrowSpeed, g_settings.magicPredictionStrength);
+            g_settings.arrowSpeed, g_settings.magicPredictionStrength,
+            g_settings.lockTargetSmoothing);
     }
 
     // Verifica se o ator é um dragão (pela palavra-chave da raça)
@@ -250,6 +262,9 @@ namespace AimAssist {
             g_vel = RE::NiPoint3{};
             return;
         }
+
+        // Velocidade vertical só para dragões (em outros, vira ruído de salto/animação)
+        if (!IsDragon(actor)) raw.z = 0.0f;
 
         // Suaviza para o movimento da animação não causar tremor
         g_vel = g_vel * 0.7f + raw * 0.3f;
@@ -352,6 +367,24 @@ namespace AimAssist {
         return true;
     }
 
+    // Suaviza o ângulo-alvo para filtrar o balanço rápido do osso e da velocidade
+    void SmoothTarget(float& yaw, float& pitch, float delta) {
+        if (g_settings.lockTargetSmoothing <= 0.0f) return;
+
+        if (!g_smValid) {
+            g_smYaw = yaw;
+            g_smPitch = pitch;
+            g_smValid = true;
+            return;
+        }
+
+        float a = 1.0f - std::exp(-g_settings.lockTargetSmoothing * delta);
+        g_smYaw += NormalizeAngle(yaw - g_smYaw) * a;
+        g_smPitch += NormalizeAngle(pitch - g_smPitch) * a;
+        yaw = g_smYaw;
+        pitch = g_smPitch;
+    }
+
     // Procura o inimigo hostil mais próximo da mira dentro do cone (em radianos)
     RE::Actor* FindBestTarget(RE::PlayerCharacter* player, const RE::NiPoint3& camPos,
                               float curYaw, float curPitch, float maxDiff,
@@ -422,7 +455,9 @@ namespace AimAssist {
         if (target) {
             TrackVelocity(target, delta);
             RE::NiPoint3 aim = ApplyLead(GetAimPoint(target), camPos);
-            if (!AnglesTo(camPos, aim, tYaw, tPitch, dist)) {
+            if (AnglesTo(camPos, aim, tYaw, tPitch, dist)) {
+                SmoothTarget(tYaw, tPitch, delta);
+            } else {
                 target = nullptr;
                 ResetLock();
             }
@@ -442,6 +477,8 @@ namespace AimAssist {
             ResetVelocity();
             TrackVelocity(target, delta);
             AnglesTo(camPos, ApplyLead(pos, camPos), tYaw, tPitch, dist);
+            g_smValid = false;
+            SmoothTarget(tYaw, tPitch, delta);   // inicializa o filtro com o valor atual
             g_lockId = target->GetFormID();
             g_offYaw = NormalizeAngle(curYaw - tYaw);
             g_offPitch = NormalizeAngle(curPitch - tPitch);
@@ -455,7 +492,7 @@ namespace AimAssist {
             float inYaw = NormalizeAngle(curYaw - g_prevYaw);
             float inPitch = NormalizeAngle(curPitch - g_prevPitch);
             float mag = std::sqrt(inYaw * inYaw + inPitch * inPitch);
-            if (mag > 0.0003f) {
+            if (mag > INPUT_DEADZONE) {
                 g_offYaw += inYaw * g_settings.lockInputScale;
                 g_offPitch += inPitch * g_settings.lockInputScale;
                 g_userAdjusted = true;
