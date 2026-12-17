@@ -6,13 +6,13 @@
 #include <string>
 
 namespace AimAssist {
-    constexpr float MAX_DISTANCE = 3500.0f;   // Alcance máximo (~50 metros no jogo)
+    constexpr float MAX_DISTANCE = 3500.0f;      // Alcance máximo (~50 metros no jogo)
 
-    // Velocidades estimadas dos projéteis (unidades do jogo por segundo)
-    constexpr float ARROW_SPEED = 4500.0f;
-    constexpr float SPELL_SPEED = 1500.0f;
-    constexpr float MAX_LEAD_TIME = 1.5f;      // Nunca mira mais que 1,5 s à frente
-    constexpr float MAX_TARGET_SPEED = 2500.0f; // Velocidade máxima considerada do alvo
+    // Estimativas de projéteis (unidades do jogo)
+    constexpr float SPELL_SPEED = 1500.0f;       // Velocidade estimada de magia de projétil
+    constexpr float ARROW_GRAVITY = 470.0f;      // Aceleração da queda da flecha (estimativa)
+    constexpr float MAX_LEAD_TIME = 1.5f;        // Nunca mira mais que 1,5 s à frente
+    constexpr float MAX_TARGET_SPEED = 2500.0f;  // Velocidade máxima considerada do alvo
 
     // Configurações (valores padrão, sobrescritos pelo .ini)
     struct Settings {
@@ -33,7 +33,10 @@ namespace AimAssist {
         bool requireLineOfSight = true;     // Só trava em alvos que o jogador enxerga
         float lockLosGraceSec = 0.5f;       // Tempo sem visão antes de soltar o lock
         float lockMaxPitchDeg = 45.0f;      // Inclinação máxima (cima/baixo) para travar
-        float predictionStrength = 0.5f;    // Prediction: 0 = desligada, 1 = mira no ponto estimado
+        float arrowPredictionStrength = 1.0f; // Flechas: adiantamento em alvos em movimento
+        float arrowDropComp = 1.0f;         // Flechas: compensação da queda (0 = desligada)
+        float arrowSpeed = 4500.0f;         // Flechas: velocidade estimada (unidades/s)
+        float magicPredictionStrength = 0.0f; // Magias: adiantamento (0 = como antes)
     };
     inline Settings g_settings;
 
@@ -145,7 +148,10 @@ namespace AimAssist {
             else if (key == "RequireLineOfSight") g_settings.requireLineOfSight = (f >= 0.5f);
             else if (key == "LockLosGraceSec") g_settings.lockLosGraceSec = f;
             else if (key == "LockMaxPitchDeg") g_settings.lockMaxPitchDeg = f;
-            else if (key == "PredictionStrength") g_settings.predictionStrength = f;
+            else if (key == "ArrowPredictionStrength") g_settings.arrowPredictionStrength = f;
+            else if (key == "ArrowDropComp") g_settings.arrowDropComp = f;
+            else if (key == "ArrowSpeed") g_settings.arrowSpeed = f;
+            else if (key == "MagicPredictionStrength") g_settings.magicPredictionStrength = f;
         }
 
         // Limites de segurança
@@ -161,14 +167,17 @@ namespace AimAssist {
         g_settings.magicAimMode = std::clamp(g_settings.magicAimMode, 0, 2);
         g_settings.lockLosGraceSec = std::clamp(g_settings.lockLosGraceSec, 0.0f, 5.0f);
         g_settings.lockMaxPitchDeg = std::clamp(g_settings.lockMaxPitchDeg, 5.0f, 89.0f);
-        g_settings.predictionStrength = std::clamp(g_settings.predictionStrength, 0.0f, 2.0f);
+        g_settings.arrowPredictionStrength = std::clamp(g_settings.arrowPredictionStrength, 0.0f, 2.0f);
+        g_settings.arrowDropComp = std::clamp(g_settings.arrowDropComp, 0.0f, 3.0f);
+        g_settings.arrowSpeed = std::clamp(g_settings.arrowSpeed, 500.0f, 20000.0f);
+        g_settings.magicPredictionStrength = std::clamp(g_settings.magicPredictionStrength, 0.0f, 2.0f);
 
         SKSE::log::info(
             "AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}, AimAtHead={}, "
             "FrictionStrength={}, FrictionAngleDeg={}, DragonUseBodyCenter={}, DragonHeightOffset={}, "
             "LockMode={}, LockInputScale={}, LockMaxOffsetDeg={}, LockPullSpeed={}, MagicAimMode={}, "
             "LockBreakAway={}, RequireLineOfSight={}, LockLosGraceSec={}, LockMaxPitchDeg={}, "
-            "PredictionStrength={}",
+            "ArrowPredictionStrength={}, ArrowDropComp={}, ArrowSpeed={}, MagicPredictionStrength={}",
             g_settings.maxAngleDeg, g_settings.smoothSpeed, g_settings.targetHeight,
             g_settings.aimAtHead, g_settings.frictionStrength, g_settings.frictionAngleDeg,
             g_settings.dragonUseBodyCenter, g_settings.dragonHeightOffset,
@@ -176,7 +185,8 @@ namespace AimAssist {
             g_settings.lockPullSpeed, g_settings.magicAimMode,
             g_settings.lockBreakAway, g_settings.requireLineOfSight,
             g_settings.lockLosGraceSec, g_settings.lockMaxPitchDeg,
-            g_settings.predictionStrength);
+            g_settings.arrowPredictionStrength, g_settings.arrowDropComp,
+            g_settings.arrowSpeed, g_settings.magicPredictionStrength);
     }
 
     // Verifica se o ator é um dragão (pela palavra-chave da raça)
@@ -251,14 +261,29 @@ namespace AimAssist {
         }
     }
 
-    // Adianta o ponto de mira conforme a velocidade do alvo e o tempo de voo do projétil
+    // Ajusta o ponto de mira conforme o tipo de projétil:
+    //  - Flecha: adianta pelo movimento do alvo e sobe o ponto para compensar a queda
+    //  - Magia: só adianta pelo movimento (e só se MagicPredictionStrength > 0)
     RE::NiPoint3 ApplyLead(const RE::NiPoint3& aimPos, const RE::NiPoint3& camPos) {
-        if (g_settings.predictionStrength <= 0.0f || !g_velValid) return aimPos;
-
         float dist = (aimPos - camPos).Length();
-        float speed = g_isBow ? ARROW_SPEED : SPELL_SPEED;
-        float t = std::min(dist / speed, MAX_LEAD_TIME) * g_settings.predictionStrength;
-        return aimPos + g_vel * t;
+        RE::NiPoint3 result = aimPos;
+
+        if (g_isBow) {
+            float t = std::min(dist / g_settings.arrowSpeed, MAX_LEAD_TIME);
+
+            if (g_settings.arrowPredictionStrength > 0.0f && g_velValid) {
+                result = result + g_vel * (t * g_settings.arrowPredictionStrength);
+            }
+            if (g_settings.arrowDropComp > 0.0f) {
+                result.z += 0.5f * ARROW_GRAVITY * t * t * g_settings.arrowDropComp;
+            }
+        } else {
+            if (g_settings.magicPredictionStrength > 0.0f && g_velValid) {
+                float t = std::min(dist / SPELL_SPEED, MAX_LEAD_TIME);
+                result = result + g_vel * (t * g_settings.magicPredictionStrength);
+            }
+        }
+        return result;
     }
 
     // O jogador enxerga este ator? (se a opção estiver desligada, sempre true)
@@ -416,7 +441,7 @@ namespace AimAssist {
             }
             ResetVelocity();
             TrackVelocity(target, delta);
-            AnglesTo(camPos, pos, tYaw, tPitch, dist);
+            AnglesTo(camPos, ApplyLead(pos, camPos), tYaw, tPitch, dist);
             g_lockId = target->GetFormID();
             g_offYaw = NormalizeAngle(curYaw - tYaw);
             g_offPitch = NormalizeAngle(curPitch - tPitch);
@@ -462,7 +487,7 @@ namespace AimAssist {
             g_offPitch *= k;
         }
 
-        // 6) Aplica: posição do alvo (com prediction) + offset do jogador
+        // 6) Aplica: posição do alvo (com prediction e queda) + offset do jogador
         float yaw = curYaw + NormalizeAngle(tYaw + g_offYaw - curYaw);
         float pitch = curPitch + NormalizeAngle(tPitch + g_offPitch - curPitch);
         player->SetRotationZ(yaw);
