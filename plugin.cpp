@@ -8,6 +8,12 @@
 namespace AimAssist {
     constexpr float MAX_DISTANCE = 3500.0f;   // Alcance máximo (~50 metros no jogo)
 
+    // Velocidades estimadas dos projéteis (unidades do jogo por segundo)
+    constexpr float ARROW_SPEED = 4500.0f;
+    constexpr float SPELL_SPEED = 1500.0f;
+    constexpr float MAX_LEAD_TIME = 1.5f;      // Nunca mira mais que 1,5 s à frente
+    constexpr float MAX_TARGET_SPEED = 2500.0f; // Velocidade máxima considerada do alvo
+
     // Configurações (valores padrão, sobrescritos pelo .ini)
     struct Settings {
         float maxAngleDeg = 12.0f;          // Cone para escolher o alvo (graus)
@@ -27,6 +33,7 @@ namespace AimAssist {
         bool requireLineOfSight = true;     // Só trava em alvos que o jogador enxerga
         float lockLosGraceSec = 0.5f;       // Tempo sem visão antes de soltar o lock
         float lockMaxPitchDeg = 45.0f;      // Inclinação máxima (cima/baixo) para travar
+        float predictionStrength = 0.5f;    // Prediction: 0 = desligada, 1 = mira no ponto estimado
     };
     inline Settings g_settings;
 
@@ -43,6 +50,20 @@ namespace AimAssist {
     inline bool g_userAdjusted = false;
     inline float g_noLosTime = 0.0f;
 
+    // Estado da prediction
+    inline bool g_isBow = true;             // true = arco/besta, false = magia
+    inline RE::FormID g_velId = 0;
+    inline bool g_velValid = false;
+    inline RE::NiPoint3 g_velLastPos{};
+    inline RE::NiPoint3 g_vel{};
+
+    void ResetVelocity() {
+        g_velId = 0;
+        g_velValid = false;
+        g_velLastPos = RE::NiPoint3{};
+        g_vel = RE::NiPoint3{};
+    }
+
     // keepIgnore = true mantém o alvo ignorado (usado ao escapar do lock)
     void ResetLock(bool keepIgnore = false) {
         g_lockId = 0;
@@ -52,6 +73,7 @@ namespace AimAssist {
         g_noLosTime = 0.0f;
         g_hasPrev = false;
         if (!keepIgnore) g_ignoreId = 0;
+        ResetVelocity();
     }
 
     // Remove espaços no começo e no fim
@@ -123,6 +145,7 @@ namespace AimAssist {
             else if (key == "RequireLineOfSight") g_settings.requireLineOfSight = (f >= 0.5f);
             else if (key == "LockLosGraceSec") g_settings.lockLosGraceSec = f;
             else if (key == "LockMaxPitchDeg") g_settings.lockMaxPitchDeg = f;
+            else if (key == "PredictionStrength") g_settings.predictionStrength = f;
         }
 
         // Limites de segurança
@@ -138,19 +161,22 @@ namespace AimAssist {
         g_settings.magicAimMode = std::clamp(g_settings.magicAimMode, 0, 2);
         g_settings.lockLosGraceSec = std::clamp(g_settings.lockLosGraceSec, 0.0f, 5.0f);
         g_settings.lockMaxPitchDeg = std::clamp(g_settings.lockMaxPitchDeg, 5.0f, 89.0f);
+        g_settings.predictionStrength = std::clamp(g_settings.predictionStrength, 0.0f, 2.0f);
 
         SKSE::log::info(
             "AimAssist: MaxAngleDeg={}, SmoothSpeed={}, TargetHeight={}, AimAtHead={}, "
             "FrictionStrength={}, FrictionAngleDeg={}, DragonUseBodyCenter={}, DragonHeightOffset={}, "
             "LockMode={}, LockInputScale={}, LockMaxOffsetDeg={}, LockPullSpeed={}, MagicAimMode={}, "
-            "LockBreakAway={}, RequireLineOfSight={}, LockLosGraceSec={}, LockMaxPitchDeg={}",
+            "LockBreakAway={}, RequireLineOfSight={}, LockLosGraceSec={}, LockMaxPitchDeg={}, "
+            "PredictionStrength={}",
             g_settings.maxAngleDeg, g_settings.smoothSpeed, g_settings.targetHeight,
             g_settings.aimAtHead, g_settings.frictionStrength, g_settings.frictionAngleDeg,
             g_settings.dragonUseBodyCenter, g_settings.dragonHeightOffset,
             g_settings.lockMode, g_settings.lockInputScale, g_settings.lockMaxOffsetDeg,
             g_settings.lockPullSpeed, g_settings.magicAimMode,
             g_settings.lockBreakAway, g_settings.requireLineOfSight,
-            g_settings.lockLosGraceSec, g_settings.lockMaxPitchDeg);
+            g_settings.lockLosGraceSec, g_settings.lockMaxPitchDeg,
+            g_settings.predictionStrength);
     }
 
     // Verifica se o ator é um dragão (pela palavra-chave da raça)
@@ -192,6 +218,49 @@ namespace AimAssist {
         return pos;
     }
 
+    // ---------------- PREDICTION ----------------
+    // Atualiza a velocidade estimada do alvo (chamar uma vez por frame, para o alvo atual)
+    void TrackVelocity(RE::Actor* actor, float delta) {
+        if (!actor || delta <= 0.0001f || delta > 0.1f) return;
+
+        RE::NiPoint3 pos = actor->GetPosition();
+        if (!g_velValid || g_velId != actor->GetFormID()) {
+            g_velId = actor->GetFormID();
+            g_velLastPos = pos;
+            g_vel = RE::NiPoint3{};
+            g_velValid = true;
+            return;
+        }
+
+        RE::NiPoint3 raw = (pos - g_velLastPos) * (1.0f / delta);
+        g_velLastPos = pos;
+
+        // Salto grande (teleporte, troca de célula): ignora e zera
+        if (raw.Length() > MAX_TARGET_SPEED * 2.0f) {
+            g_vel = RE::NiPoint3{};
+            return;
+        }
+
+        // Suaviza para o movimento da animação não causar tremor
+        g_vel = g_vel * 0.7f + raw * 0.3f;
+
+        // Limita a velocidade considerada
+        float speed = g_vel.Length();
+        if (speed > MAX_TARGET_SPEED && speed > 0.0f) {
+            g_vel = g_vel * (MAX_TARGET_SPEED / speed);
+        }
+    }
+
+    // Adianta o ponto de mira conforme a velocidade do alvo e o tempo de voo do projétil
+    RE::NiPoint3 ApplyLead(const RE::NiPoint3& aimPos, const RE::NiPoint3& camPos) {
+        if (g_settings.predictionStrength <= 0.0f || !g_velValid) return aimPos;
+
+        float dist = (aimPos - camPos).Length();
+        float speed = g_isBow ? ARROW_SPEED : SPELL_SPEED;
+        float t = std::min(dist / speed, MAX_LEAD_TIME) * g_settings.predictionStrength;
+        return aimPos + g_vel * t;
+    }
+
     // O jogador enxerga este ator? (se a opção estiver desligada, sempre true)
     bool HasLOS(RE::PlayerCharacter* player, RE::Actor* actor) {
         if (!g_settings.requireLineOfSight) return true;
@@ -212,19 +281,22 @@ namespace AimAssist {
         return true;   // modo 2: qualquer magia mirada (inclui contínuas)
     }
 
+    // Arco/besta sendo puxado?
+    bool IsBowAim(RE::PlayerCharacter* player) {
+        auto attackState = player->AsActorState()->GetAttackState();
+        return attackState == RE::ATTACK_STATE_ENUM::kBowDraw ||
+               attackState == RE::ATTACK_STATE_ENUM::kBowAttached ||
+               attackState == RE::ATTACK_STATE_ENUM::kBowDrawn;
+    }
+
     // Verifica se o jogador está mirando com arco/besta ou carregando magia
     bool IsPlayerAiming(RE::PlayerCharacter* player) {
         if (!player) return false;
 
-        // 1. Checa se está puxando a corda do arco ou mirando com besta
-        auto attackState = player->AsActorState()->GetAttackState();
-        if (attackState == RE::ATTACK_STATE_ENUM::kBowDraw ||
-            attackState == RE::ATTACK_STATE_ENUM::kBowAttached ||
-            attackState == RE::ATTACK_STATE_ENUM::kBowDrawn) {
-            return true;
-        }
+        // 1. Arco/besta
+        if (IsBowAim(player)) return true;
 
-        // 2. Checa se está preparando uma magia do tipo escolhido em qualquer mão
+        // 2. Magia do tipo escolhido em qualquer mão
         for (int i = 0; i < 2; ++i) {
             auto caster = player->GetMagicCaster(static_cast<RE::MagicSystem::CastingSource>(i));
             if (caster && caster->state.underlying() != 0 &&
@@ -323,7 +395,9 @@ namespace AimAssist {
 
         float tYaw = 0.0f, tPitch = 0.0f, dist = 0.0f;
         if (target) {
-            if (!AnglesTo(camPos, GetAimPoint(target), tYaw, tPitch, dist)) {
+            TrackVelocity(target, delta);
+            RE::NiPoint3 aim = ApplyLead(GetAimPoint(target), camPos);
+            if (!AnglesTo(camPos, aim, tYaw, tPitch, dist)) {
                 target = nullptr;
                 ResetLock();
             }
@@ -340,6 +414,8 @@ namespace AimAssist {
                 g_hasPrev = true;
                 return;
             }
+            ResetVelocity();
+            TrackVelocity(target, delta);
             AnglesTo(camPos, pos, tYaw, tPitch, dist);
             g_lockId = target->GetFormID();
             g_offYaw = NormalizeAngle(curYaw - tYaw);
@@ -386,7 +462,7 @@ namespace AimAssist {
             g_offPitch *= k;
         }
 
-        // 6) Aplica: posição do alvo + offset do jogador
+        // 6) Aplica: posição do alvo (com prediction) + offset do jogador
         float yaw = curYaw + NormalizeAngle(tYaw + g_offYaw - curYaw);
         float pitch = curPitch + NormalizeAngle(tPitch + g_offPitch - curPitch);
         player->SetRotationZ(yaw);
@@ -434,6 +510,9 @@ namespace AimAssist {
         float pitch = currentPitch;
 
         if (bestTarget) {
+            TrackVelocity(bestTarget, delta);
+            bestTargetPos = ApplyLead(bestTargetPos, camPos);
+
             // 1) Friction: devolve parte do giro que o jogador acabou de fazer
             if (g_hasPrev && g_settings.frictionStrength > 0.0f &&
                 bestAngleDiff < g_settings.frictionAngleDeg * (RE::NI_PI / 180.0f)) {
@@ -452,6 +531,8 @@ namespace AimAssist {
 
             player->SetRotationZ(yaw);
             player->SetRotationX(pitch);
+        } else {
+            ResetVelocity();
         }
 
         g_prevYaw = yaw;
@@ -469,6 +550,7 @@ namespace AimAssist {
         if (!camera || !camera->cameraRoot) return;
 
         RE::NiPoint3 camPos = camera->cameraRoot->world.translate;
+        g_isBow = IsBowAim(player);
 
         if (g_settings.lockMode) {
             UpdateLock(player, delta, camPos);
